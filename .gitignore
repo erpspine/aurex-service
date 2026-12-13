@@ -1,0 +1,8 @@
+bin/
+obj/
+data/
+appsettings.Production.json
+publish/
+build-verify/
+.vs/
+*.user
