@@ -55,6 +55,10 @@ public sealed class ControllerOptions
     [Range(0, 3)]
     public int Door { get; init; }
 
+    // Set only after the installer verifies the distinct exit relay/channel.
+    [Range(0, 3)]
+    public int? ExitDoor { get; init; }
+
     public string Serial { get; init; } = "";
 
     public bool ManageCards { get; init; } = true;
