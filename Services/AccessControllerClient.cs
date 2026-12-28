@@ -51,6 +51,17 @@ public sealed class AccessControllerClient(
             credential);
     }
 
+    public async Task OpenExitGateAsync(CancellationToken cancellationToken)
+    {
+        if (!Enabled)
+            throw new InvalidOperationException("The access controller is disabled.");
+        if (_options.ExitDoor is not int door || door < 0 || door > 3 || door == _options.Door)
+            throw new InvalidOperationException("A distinct verified exit channel has not been configured.");
+
+        await SendCommandAsync("OpenDoor", new { Door = door, Open = 1 }, cancellationToken);
+        logger.LogInformation("ZOJE exit OpenDoor accepted for door {Door}", door);
+    }
+
     public async Task<JsonElement> GetStatusAsync(CancellationToken cancellationToken) =>
         await SendCommandAsync("GetStatus", new { }, cancellationToken);
 
