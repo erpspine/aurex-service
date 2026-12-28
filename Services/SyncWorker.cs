@@ -173,6 +173,12 @@ public sealed class SyncWorker(
                         result = new CommandResult("Completed", "Gate open request sent to the controller.");
                         await TryLogAsync("OPEN_DOOR", "Success", command.Id, cancellationToken);
                     }
+                    else if (string.Equals(command.Type, "open_exit", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await controller.OpenExitGateAsync(cancellationToken);
+                        result = new CommandResult("Completed", "Exit open request accepted by the controller.");
+                        await TryLogAsync("OPEN_EXIT", "Success", command.Id, cancellationToken);
+                    }
                     else if (string.Equals(command.Type, "add_card", StringComparison.OrdinalIgnoreCase))
                     {
                         if (!uint.TryParse(command.CardNumber, out var cardNumber))
