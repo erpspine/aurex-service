@@ -16,7 +16,7 @@ public sealed class AgentOptions
     public int ControllerPollSeconds { get; init; } = 2;
 
     [Range(1, 300)]
-    public int RemoteCommandPollSeconds { get; init; } = 5;
+    public int RemoteCommandPollSeconds { get; init; } = 2;
 
     [Required]
     public string DatabasePath { get; init; } = @"C:\ProgramData\Aurex\agent.db";
