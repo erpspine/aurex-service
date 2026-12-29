@@ -15,53 +15,86 @@ public sealed class SyncWorker(
     private readonly AgentOptions _options = options.Value;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private DateTimeOffset _nextCloudSync = DateTimeOffset.MinValue;
-    private DateTimeOffset _nextCommandPoll = DateTimeOffset.MinValue;
+    // Gate polling never waits for membership downloads, attendance uploads
+    // or the rest of the card synchronization backlog. A single remote loop
+    // still handles commands sequentially; serialize physical controller writes
+    // between the two loops, and release the lock before any cloud reporting.
+    private readonly SemaphoreSlim _controllerWrites = new(1, 1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
         {
-            while (!stoppingToken.IsCancellationRequested)
-            {
-                if (_options.Cloud.Enabled && DateTimeOffset.UtcNow >= _nextCloudSync)
-                {
-                    try
-                    {
-                        await SyncCloudAsync(stoppingToken);
-                    }
-                    catch (Exception exception)
-                    {
-                        status.RecordError(exception);
-                        logger.LogError(exception, "Cloud synchronization failed");
-                        await TryLogAsync("CloudSync", "Failed", exception.Message, stoppingToken);
-                    }
-                    _nextCloudSync = DateTimeOffset.UtcNow.AddSeconds(_options.SyncIntervalSeconds);
-                }
-
-                if (_options.Cloud.Enabled && DateTimeOffset.UtcNow >= _nextCommandPoll)
-                {
-                    try
-                    {
-                        await ProcessRemoteCommandsAsync(stoppingToken);
-                    }
-                    catch (Exception exception)
-                    {
-                        status.RecordError(exception);
-                        logger.LogError(exception, "Remote command polling failed");
-                    }
-                    _nextCommandPoll = DateTimeOffset.UtcNow.AddSeconds(_options.RemoteCommandPollSeconds);
-                }
-
-                if (controller.Enabled && _options.Controller.ManageCards)
-                    await ProcessControllerCommandsAsync(stoppingToken);
-
-                await Task.Delay(TimeSpan.FromSeconds(_options.ControllerPollSeconds), stoppingToken);
-            }
+            await Task.WhenAll(PollRemoteCommandsAsync(stoppingToken), RunMaintenanceAsync(stoppingToken));
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             // Normal service shutdown.
         }
+    }
+
+    private async Task PollRemoteCommandsAsync(CancellationToken stoppingToken)
+    {
+        if (!_options.Cloud.Enabled) return;
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await ProcessRemoteCommandsAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+            catch (Exception exception)
+            {
+                status.RecordError(exception);
+                logger.LogError(exception, "Remote command polling failed");
+            }
+            await Task.Delay(TimeSpan.FromSeconds(_options.RemoteCommandPollSeconds), stoppingToken);
+        }
+    }
+
+    private async Task RunMaintenanceAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            if (_options.Cloud.Enabled && DateTimeOffset.UtcNow >= _nextCloudSync)
+            {
+                try
+                {
+                    await SyncCloudAsync(stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+                catch (Exception exception)
+                {
+                    status.RecordError(exception);
+                    logger.LogError(exception, "Cloud synchronization failed");
+                    await TryLogAsync("CloudSync", "Failed", exception.Message, stoppingToken);
+                }
+                _nextCloudSync = DateTimeOffset.UtcNow.AddSeconds(_options.SyncIntervalSeconds);
+            }
+            if (controller.Enabled && _options.Controller.ManageCards)
+            {
+                try { await ProcessControllerCommandsAsync(stoppingToken); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+                catch (Exception exception)
+                {
+                    status.RecordError(exception);
+                    logger.LogError(exception, "Controller card synchronization failed");
+                }
+            }
+            await Task.Delay(TimeSpan.FromSeconds(_options.ControllerPollSeconds), stoppingToken);
+        }
+    }
+
+    private async Task WithControllerAsync(Func<Task> action, CancellationToken cancellationToken, DateTimeOffset? expiresAt = null)
+    {
+        await _controllerWrites.WaitAsync(cancellationToken);
+        try
+        {
+            if (expiresAt is not null && expiresAt.Value <= DateTimeOffset.UtcNow)
+                throw new InvalidOperationException("Remote command has expired.");
+            await action();
+        }
+        finally { _controllerWrites.Release(); }
     }
 
     private async Task ProcessControllerCommandsAsync(CancellationToken cancellationToken)
@@ -73,9 +106,9 @@ public sealed class SyncWorker(
                 var payload = JsonSerializer.Deserialize<ControllerCardPayload>(item.Payload, JsonOptions)
                     ?? throw new InvalidOperationException("Controller command payload is invalid.");
                 if (item.CommandType is "ADD_CARD" or "UPDATE_CARD")
-                    await controller.AddOrUpdateCardAsync(payload, cancellationToken);
+                    await WithControllerAsync(() => controller.AddOrUpdateCardAsync(payload, cancellationToken), cancellationToken);
                 else if (item.CommandType == "DELETE_CARD")
-                    await controller.DeleteCardAsync(item.CardNumber, cancellationToken);
+                    await WithControllerAsync(() => controller.DeleteCardAsync(item.CardNumber, cancellationToken), cancellationToken);
                 else
                     throw new InvalidOperationException($"Unsupported local command: {item.CommandType}");
 
@@ -148,7 +181,9 @@ public sealed class SyncWorker(
 
     private async Task ProcessRemoteCommandsAsync(CancellationToken cancellationToken)
     {
-        foreach (var command in await cloud.GetCommandsAsync(cancellationToken))
+        foreach (var command in (await cloud.GetCommandsAsync(cancellationToken))
+            .OrderBy(command => string.Equals(command.Type, "open_gate", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(command.Type, "open_exit", StringComparison.OrdinalIgnoreCase) ? 0 : 1))
         {
             var result = await store.GetCommandResultAsync(command.Id, cancellationToken);
             if (result is null)
@@ -169,13 +204,13 @@ public sealed class SyncWorker(
                                 ?? throw new InvalidOperationException("Command member is not available locally.");
                         }
 
-                        await controller.OpenGateAsync(member, member?.AccessCode ?? "REMOTE", cancellationToken);
+                        await WithControllerAsync(() => controller.OpenGateAsync(member, member?.AccessCode ?? "REMOTE", cancellationToken), cancellationToken, command.ExpiresAt);
                         result = new CommandResult("Completed", "Gate open request sent to the controller.");
                         await TryLogAsync("OPEN_DOOR", "Success", command.Id, cancellationToken);
                     }
                     else if (string.Equals(command.Type, "open_exit", StringComparison.OrdinalIgnoreCase))
                     {
-                        await controller.OpenExitGateAsync(cancellationToken);
+                        await WithControllerAsync(() => controller.OpenExitGateAsync(cancellationToken), cancellationToken, command.ExpiresAt);
                         result = new CommandResult("Completed", "Exit open request accepted by the controller.");
                         await TryLogAsync("OPEN_EXIT", "Success", command.Id, cancellationToken);
                     }
@@ -189,7 +224,7 @@ public sealed class SyncWorker(
                             string.IsNullOrWhiteSpace(command.MemberName) ? "Member" : command.MemberName,
                             command.ExpiryDate);
 
-                        await controller.AddOrUpdateCardAsync(payload, cancellationToken);
+                        await WithControllerAsync(() => controller.AddOrUpdateCardAsync(payload, cancellationToken), cancellationToken);
                         result = new CommandResult("Completed", $"Card {cardNumber} synced to controller.");
                         await TryLogAsync("ADD_CARD", "Success", command.Id, cancellationToken);
                     }
@@ -198,7 +233,7 @@ public sealed class SyncWorker(
                         if (!uint.TryParse(command.CardNumber, out var cardNumber))
                             throw new InvalidOperationException("Card number is required for delete_card command.");
 
-                        await controller.DeleteCardAsync(cardNumber, cancellationToken);
+                        await WithControllerAsync(() => controller.DeleteCardAsync(cardNumber, cancellationToken), cancellationToken);
                         result = new CommandResult("Completed", $"Card {cardNumber} removed from controller.");
                         await TryLogAsync("DELETE_CARD", "Success", command.Id, cancellationToken);
                     }
